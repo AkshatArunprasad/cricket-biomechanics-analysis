@@ -396,21 +396,21 @@ export default function UploadPage() {
     setIsUploading(true);
     setMsgIdx(0);
 
-    // Get the authenticated user's UUID from Supabase Auth.
-    // ProtectedRoute ensures this page is only reachable with a session.
-    const { data: { user } } = await supabase.auth.getUser()
-    const userId = user?.id ?? null
+    // Get the current login session. The backend checks this access token
+    // with Supabase to find out who is uploading, so we never send a user id
+    // ourselves (anyone could fake one).
+    const { data: { session } } = await supabase.auth.getSession()
+    const accessToken = session?.access_token
 
     const formData = new FormData();
     formData.append("file", videoFile);
     formData.append("handedness", handedness);
-    if (userId) formData.append("user_id", userId);
-    // If userId is null the backend ghost-user fallback handles it.
 
     try {
       // Send the file to FastAPI
       const response = await fetch(`${API_BASE_URL}/upload-video/`, {
         method: "POST",
+        headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {},
         body: formData,
       });
 
@@ -421,7 +421,13 @@ export default function UploadPage() {
       } else {
         const errorBody = await response.text();
         console.error('Upload failed:', response.status, errorBody);
-        alert(`Upload failed (${response.status}). Check the FastAPI terminal for details.`);
+        // FastAPI sends errors as {"detail": "..."}; show that message if present.
+        let message = `Upload failed (${response.status}).`
+        try {
+          const parsed = JSON.parse(errorBody)
+          if (typeof parsed.detail === 'string') message = parsed.detail
+        } catch { /* not JSON — keep the generic message */ }
+        alert(message);
         setIsUploading(false);
       }
     } catch (error) {

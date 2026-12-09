@@ -118,7 +118,22 @@ npm run dev
 
 ### Database Setup
 
-Run `supabase/schema.sql` in the Supabase SQL Editor to create the required tables, RLS policies, and the profile-creation trigger. Then create a public storage bucket named `videos`.
+Run `supabase/schema.sql` in the Supabase SQL Editor to create the required tables, RLS policies, and the profile-creation trigger. Then create a **private** storage bucket named `videos` and run `supabase/storage_policies.sql`, which lets each user open only their own files.
+
+### Security notes
+
+- The backend identifies users from their Supabase login token (`Authorization: Bearer <token>`), verified with Supabase Auth. It never trusts a user id sent by the client.
+- Videos and annotated frames are stored per user (`<user_id>/...`) in a private bucket and opened through short-lived signed links.
+- Uploaded files are deleted from the server once analysis finishes. Videos longer than `MAX_VIDEO_SECONDS` (default 30 s) or larger than 100 MB are rejected.
+- Only origins listed in `ALLOWED_ORIGINS` can call the API.
+
+### Running with Docker
+
+```bash
+cd backend
+docker build -t cricketvision-api .
+docker run -p 7860:7860 --env-file .env cricketvision-api
+```
 
 ---
 

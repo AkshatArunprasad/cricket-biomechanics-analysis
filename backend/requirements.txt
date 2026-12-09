@@ -1,9 +1,10 @@
 fastapi
-uvicorn
-opencv-python
-mediapipe
+uvicorn[standard]
+# mediapipe installs its own OpenCV build (opencv-contrib-python), so we don't
+# list opencv-python separately: having two OpenCV packages makes them clash.
+mediapipe>=0.10.33
 numpy
 python-multipart
 google-genai
 python-dotenv
-supabase
+supabase>=2.0
