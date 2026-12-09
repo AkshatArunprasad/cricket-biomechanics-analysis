@@ -2,6 +2,8 @@ fastapi
 uvicorn
 opencv-python
 mediapipe
+numpy
 python-multipart
-google-generativeai
+google-genai
 python-dotenv
+supabase
