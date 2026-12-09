@@ -30,6 +30,26 @@ const T = {
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
+// Files live in a private Storage bucket, so the database stores the file's
+// path and we ask Supabase for a short-lived signed link when it's clicked.
+// Older sessions saved a full public URL, which we open as-is.
+async function openStoredFile(event, pathOrUrl) {
+  if (pathOrUrl.startsWith('http')) return
+  event.preventDefault()
+  const tab = window.open('', '_blank')
+  const { data, error } = await supabase.storage
+    .from('videos')
+    .createSignedUrl(pathOrUrl, 60 * 60)
+  if (error || !data?.signedUrl) {
+    console.error('[ProfilePage] signed URL error:', error)
+    tab?.close()
+    alert('Could not open this file. Please try again.')
+    return
+  }
+  if (tab) tab.location.href = data.signedUrl
+  else window.location.href = data.signedUrl
+}
+
 function avg(arr) {
   const valid = arr.filter((v) => v != null && !isNaN(v))
   return valid.length ? valid.reduce((a, b) => a + b, 0) / valid.length : null
@@ -250,6 +270,7 @@ function SessionCard({ session, kinematics }) {
             href={session.annotated_frame_url}
             target="_blank"
             rel="noopener noreferrer"
+            onClick={(e) => openStoredFile(e, session.annotated_frame_url)}
             style={{
               backgroundColor: T.surface,
               color: T.white,

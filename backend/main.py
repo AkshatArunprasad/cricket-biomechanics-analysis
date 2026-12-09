@@ -79,53 +79,6 @@ else:
           "cloud storage and database features are disabled.")
 
 
-def get_or_create_ghost_user() -> str | None:
-    """
-    Development helper — ensures there is always at least one row in
-    `profiles` so that `sessions.user_id` FK constraints never fail while
-    the authentication UI is still being built.
-
-    Strategy
-    --------
-    1. Query `profiles` for any existing row.
-    2. If one is found, return its id.
-    3. If the table is empty, generate a fresh UUID, insert a 'Guest Bowler'
-       profile, and return that id.
-
-    Returns None if supabase_client is not initialised (keys not set).
-    """
-    if not supabase_client:
-        return None
-    try:
-        # Fetch ONE existing profile (cheapest possible query).
-        existing = (
-            supabase_client
-            .table("profiles")
-            .select("id")
-            .limit(1)
-            .execute()
-        )
-        if existing.data:
-            ghost_id = existing.data[0]["id"]
-            print(f"[INFO] Ghost user resolved: {ghost_id}")
-            return ghost_id
-
-        # No profiles exist yet — create a guest row.
-        # NOTE: profiles.id must match an auth.users row due to the FK.
-        # We use a fixed, well-known UUID so it can be pre-seeded once
-        # in the Supabase Auth dashboard (Dashboard → Auth → Users → Add user).
-        GHOST_UUID = "00000000-0000-0000-0000-000000000001"
-        supabase_client.table("profiles").insert({
-            "id":        GHOST_UUID,
-            "full_name": "Guest Bowler",
-            "role":      "player",
-        }).execute()
-        print(f"[INFO] Ghost user created: {GHOST_UUID}")
-        return GHOST_UUID
-    except Exception as exc:
-        print(f"[WARN] get_or_create_ghost_user failed: {exc}")
-        return None
-
 import json
 import re
 
@@ -207,7 +160,7 @@ Do not include any text outside the JSON object.
 #     Lets us return proper HTTP error codes (like 400 Bad Request) with a
 #     human-readable message when something goes wrong.
 
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
 
 # ── Computer-vision & maths imports ──────────────────────────────────────────
@@ -328,12 +281,21 @@ app = FastAPI(
 # between different origins by default — this is a security feature.
 #
 # CORSMiddleware tells the browser: "it's OK, let these origins talk to me."
-# allow_origins=["*"] means "accept requests from ANY origin."  This is fine
-# for local development; in production you'd restrict it to your real domain.
+# Only the origins listed in the ALLOWED_ORIGINS environment variable may
+# call the API (comma-separated, e.g. "https://cricketvision.vercel.app").
+# Defaults to the local Vite dev server so development works out of the box.
+
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv(
+        "ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+    ).split(",")
+    if origin.strip()
+]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],       # Which frontends can call us
+    allow_origins=ALLOWED_ORIGINS,  # Which frontends can call us
     allow_credentials=True,    # Allow cookies / auth headers
     allow_methods=["*"],       # Allow all HTTP methods (GET, POST, etc.)
     allow_headers=["*"],       # Allow all request headers
@@ -352,6 +314,13 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 # Maximum file size we allow (in bytes).  100 MB is generous for a single
 # bowling-action clip and prevents someone from accidentally filling the disk.
 MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024  # 100 MB
+
+# Maximum video length.  One delivery takes a few seconds, so 30 s is plenty
+# and stops a long clip from tying up the server for minutes.
+MAX_VIDEO_SECONDS = float(os.getenv("MAX_VIDEO_SECONDS", "30"))
+
+# How long signed links to private Storage files stay valid (seconds).
+SIGNED_URL_TTL_SECONDS = 60 * 60  # 1 hour
 
 # Chunk size for streaming the upload to disk.
 # 1 MB strikes a good balance: small enough to keep memory usage low on an
@@ -507,11 +476,82 @@ async def root():
 #   the network).  The "await" keyword yields control back to the event loop
 #   during those waits.
 
+def verify_user(authorization: str | None) -> str | None:
+    """
+    Work out who is uploading from their Supabase login token.
+
+    The frontend sends  "Authorization: Bearer <access_token>".  We ask
+    Supabase Auth to check the token; if it is valid, Supabase tells us the
+    user's id.  We never trust a user id sent in the request body, because
+    anyone could put someone else's id there.
+
+    Returns None only when Supabase is not configured (local development
+    without keys).  Otherwise a missing or invalid token is rejected with 401.
+    """
+    if not supabase_client:
+        return None
+
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Please log in to upload a video.")
+
+    token = authorization.split(" ", 1)[1].strip()
+    try:
+        response = supabase_client.auth.get_user(token)
+        user = response.user if response else None
+    except Exception as exc:
+        print(f"[WARN] Token verification failed: {exc}")
+        user = None
+
+    if not user:
+        raise HTTPException(
+            status_code=401,
+            detail="Your session has expired. Please log in again.",
+        )
+    return user.id
+
+
+def signed_url(storage_path: str) -> str | None:
+    """Create a temporary link to a file in the private 'videos' bucket."""
+    try:
+        result = supabase_client.storage.from_("videos").create_signed_url(
+            storage_path, SIGNED_URL_TTL_SECONDS
+        )
+        return result.get("signedURL") or result.get("signedUrl")
+    except Exception as exc:
+        print(f"[WARN] Could not create signed URL for {storage_path}: {exc}")
+        return None
+
+
 @app.post("/upload-video/")
 async def upload_video(
     file: UploadFile = File(...),
     handedness: str = Form("Right"),
-    user_id: str | None = Form(None),  # Optional — ghost user fills in when omitted
+    authorization: str | None = Header(None),
+):
+    """
+    Check who is uploading, analyse the video, and always delete the local
+    copy afterwards (whether the analysis succeeded or failed), so the
+    server's disk never fills up with old uploads.
+    """
+    user_id = verify_user(authorization)
+
+    temp_paths: list[str] = []
+    try:
+        return await process_upload(file, handedness, user_id, temp_paths)
+    finally:
+        for path in temp_paths:
+            try:
+                if os.path.exists(path):
+                    os.remove(path)
+            except OSError as exc:
+                print(f"[WARN] Could not delete temporary file {path}: {exc}")
+
+
+async def process_upload(
+    file: UploadFile,
+    handedness: str,
+    user_id: str | None,
+    temp_paths: list[str],
 ):
     """
     Accept an MP4 video upload, stream it to disk in 1 MB chunks, run
@@ -553,6 +593,7 @@ async def upload_video(
 
     unique_filename = f"{uuid.uuid4()}.mp4"
     file_path = os.path.join(UPLOAD_DIR, unique_filename)
+    temp_paths.append(file_path)  # deleted by upload_video() when we finish
 
     # ── Step 3: Stream the upload to disk in chunks ──────────────────────
     #
@@ -584,8 +625,6 @@ async def upload_video(
                 total_size += len(chunk)
                 if total_size > MAX_FILE_SIZE_BYTES:
                     # Clean up the partial file before raising an error.
-                    destination.close()
-                    os.remove(file_path)
                     raise HTTPException(
                         status_code=400,
                         detail=(
@@ -612,21 +651,23 @@ async def upload_video(
     # This step is OPTIONAL — if Supabase keys aren't set, we carry on
     # with local analysis only and video_public_url stays None.
 
-    video_public_url: str | None = None
+    # Files are stored under the user's own folder (<user_id>/...) in a
+    # PRIVATE bucket.  Nobody can open them without a signed link, and the
+    # storage policy in supabase/storage_policies.sql lets each user read only
+    # their own folder.
+    video_public_url: str | None = None  # temporary signed link, not public
 
-    if supabase_client:
+    if supabase_client and user_id:
         try:
-            storage_path = f"uploads/{unique_filename}"
+            storage_path = f"{user_id}/raw/{unique_filename}"
             with open(file_path, "rb") as vid_bytes:
                 supabase_client.storage.from_("videos").upload(
                     path=storage_path,
                     file=vid_bytes,
                     file_options={"content-type": "video/mp4"},
                 )
-            video_public_url = supabase_client.storage.from_("videos").get_public_url(
-                storage_path
-            )
-            print(f"[INFO] Video uploaded to Storage: {video_public_url}")
+            video_public_url = signed_url(storage_path)
+            print(f"[INFO] Video uploaded to Storage: {storage_path}")
         except Exception as exc:
             # Storage failure must not abort the biomechanics analysis.
             print(f"[WARN] Supabase Storage upload failed: {exc}")
@@ -723,6 +764,20 @@ async def upload_video(
 
     # Get the video's frames-per-second so we can compute timestamps.
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+
+    # Reject videos that are too long before doing any heavy processing.
+    total_frames = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
+    duration_seconds = total_frames / fps if fps else 0
+    if duration_seconds > MAX_VIDEO_SECONDS:
+        cap.release()
+        landmarker.close()
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Video is {duration_seconds:.0f} seconds long. Please trim it "
+                f"to one delivery (under {MAX_VIDEO_SECONDS:.0f} seconds)."
+            ),
+        )
 
     # We'll collect the per-frame elbow angles in a simple list of floats.
     # Even for long videos this is tiny:  36,000 frames × 8 bytes = ~0.3 MB.
@@ -1195,19 +1250,20 @@ async def upload_video(
 
     annotated_frame_url: str | None = None
 
-    if supabase_client and annotated_release_frame_b64:
+    annotated_frame_path: str | None = None  # stored in the DB; links are signed on demand
+
+    if supabase_client and user_id and annotated_release_frame_b64:
         try:
             annotated_bytes = base64.b64decode(annotated_release_frame_b64)
-            annotated_storage_path = f"annotated/{unique_filename.replace('.mp4', '.jpg')}"
+            annotated_storage_path = f"{user_id}/annotated/{unique_filename.replace('.mp4', '.jpg')}"
             supabase_client.storage.from_("videos").upload(
                 path=annotated_storage_path,
                 file=annotated_bytes,
                 file_options={"content-type": "image/jpeg"},
             )
-            annotated_frame_url = supabase_client.storage.from_("videos").get_public_url(
-                annotated_storage_path
-            )
-            print(f"[INFO] Annotated frame uploaded: {annotated_frame_url}")
+            annotated_frame_path = annotated_storage_path
+            annotated_frame_url = signed_url(annotated_storage_path)
+            print(f"[INFO] Annotated frame uploaded: {annotated_storage_path}")
         except Exception as exc:
             print(f"[WARN] Annotated frame Storage upload failed: {exc}")
 
@@ -1231,12 +1287,20 @@ async def upload_video(
     # computed — the client still receives the full metrics payload.
 
     session_id: str | None = None
-    gemini_coaching_result = None  # initialised here so the return dict is always valid
+
+    # Coaching feedback does not depend on the database, so generate it
+    # first: users still get feedback even if saving to Supabase fails.
+    gemini_coaching_result = generate_gemini_coaching(
+        handedness=handedness,
+        release_elbow_angle=release_elbow_angle,
+        body_alignment_angle=body_alignment_angle,
+        head_drop_variance=head_drop_variance,
+        camera_angle_warning=camera_angle_warning,
+    )
 
     if supabase_client:
-        # Resolve user_id: prefer the one sent by the client, fall back to
-        # the ghost user so DB inserts never fail during pre-auth development.
-        resolved_user_id = user_id or get_or_create_ghost_user()
+        # user_id comes from the verified login token (see verify_user).
+        resolved_user_id = user_id
 
         if not resolved_user_id:
             print("[WARN] No user_id available — skipping DB inserts.")
@@ -1255,20 +1319,14 @@ async def upload_video(
                         "handedness":          handedness.strip().lower(),
                         "frames_processed":    frame_count,
                         "release_frame_index": release_frame_index,
-                        "annotated_frame_url": annotated_frame_url,
+                        # Storage path (not a link): the bucket is private, so
+                        # the frontend asks for a signed link when it needs one.
+                        "annotated_frame_url": annotated_frame_path,
                     })
                     .execute()
                 )
                 session_id = session_result.data[0]["id"]
                 print(f"[INFO] Session inserted: {session_id}")
-
-                gemini_coaching_result = generate_gemini_coaching(
-                    handedness=handedness,
-                    release_elbow_angle=release_elbow_angle,
-                    body_alignment_angle=body_alignment_angle,
-                    head_drop_variance=head_drop_variance,
-                    camera_angle_warning=camera_angle_warning,
-                )
 
                 # ── 2. Insert into kinematic_data ─────────────────────────
                 supabase_client.table("kinematic_data").insert({
@@ -1308,15 +1366,8 @@ async def upload_video(
                 print(f"[ERROR] Supabase DB persist failed: {exc}")
 
 
-    # ══════════════════════════════════════════════════════════════════════
-    # TODO — FUTURE ENHANCEMENTS
-    # ══════════════════════════════════════════════════════════════════════
-    #
-    #   • Invoke Gemini API with the angle series for AI coaching feedback
-    #     and PATCH the kinematic_data row with the result.
-    #   • Compute knee_flexion, hip_shoulder_separation, arm_speed_normalised
-    #     and PATCH kinematic_data accordingly.
-    # ══════════════════════════════════════════════════════════════════════
+    # Future enhancements: compute knee flexion, hip-shoulder separation and
+    # normalised arm speed, and add them to kinematic_data.
 
     # ── Step 7: Return success response ──────────────────────────────────
 
